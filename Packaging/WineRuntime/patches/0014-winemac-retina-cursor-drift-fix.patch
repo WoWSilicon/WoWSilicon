@@ -1,0 +1,70 @@
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -65,6 +65,8 @@
+     WineWindow* lastTargetWindow;
+     WineWindow* mouseCaptureWindow;
+     BOOL forceNextMouseMoveAbsolute;
++    CGPoint warpTargetWin;
++    BOOL warpTargetValid;
+     double mouseMoveDeltaX, mouseMoveDeltaY;
+     NSUInteger unmatchedMouseDowns;
+ 
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1325,6 +1325,12 @@
+         if (ret)
+         {
+             WineEventQueue* queue;
++
++            /* Remember where we just warped (in win coords) so the next absolute
++               move event can be snapped back to it, cancelling the Retina
++               half-pixel quantization that otherwise leaks in as camera pitch. */
++            warpTargetWin = cgpoint_win_from_mac(pos);
++            warpTargetValid = TRUE;
+ 
+             // Discard all pending mouse move events.
+             [eventQueuesLock lock];
+@@ -1570,9 +1576,26 @@
+                     [clipCursorHandler clipCursorLocation:&point];
+                 point = cgpoint_win_from_mac(point);
+ 
++                /* In Retina mode win-space has twice the resolution of the Cocoa
++                   point-space, so an app that mouselooks by warping the cursor to a
++                   fixed centre targets an X.5 point. CGWarp lands on a whole backing
++                   pixel and the readback is the half-point minus an epsilon that
++                   straddles the rounding boundary, so some warp cycles read back one
++                   win pixel high and the app integrates that as upward pitch -- an
++                   intermittent vertical drift. Since we know exactly where we just
++                   warped, snap the first post-warp readback back onto that target
++                   when it is within a pixel (quantization noise), while letting any
++                   genuine movement larger than a pixel through. */
++                if (warpTargetValid)
++                {
++                    if (fabs(point.x - warpTargetWin.x) <= 1.0) point.x = warpTargetWin.x;
++                    if (fabs(point.y - warpTargetWin.y) <= 1.0) point.y = warpTargetWin.y;
++                    warpTargetValid = FALSE;
++                }
++
+                 event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, targetWindow);
+-                event->mouse_moved.x = floor(point.x);
+-                event->mouse_moved.y = floor(point.y);
++                event->mouse_moved.x = floor(point.x + 0.5);
++                event->mouse_moved.y = floor(point.y + 0.5);
+ 
+                 mouseMoveDeltaX = 0;
+                 mouseMoveDeltaY = 0;
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -674,8 +674,10 @@
+     if (ret)
+     {
+         TRACE("pointer at (%g,%g) server pos %d,%d\n", pt.x, pt.y, pos->x, pos->y);
+-        pos->x = floor(pt.x);
+-        pos->y = floor(pt.y);
++        /* Round rather than truncate so the Retina win<->point round-trip is a
++           fixed point; see the matching change in cocoa_app.m's absolute path. */
++        pos->x = floor(pt.x + 0.5);
++        pos->y = floor(pt.y + 0.5);
+     }
+     return ret;
+ }
