@@ -72,14 +72,13 @@ TZ=UTC find -s "$work_dir/staging/.wine-runtime" -exec touch -h -t 202001010000 
     --null -T "$work_dir/archive-files"
 ) | xz -6 --threads=1 > "$work_dir/$artifact_name"
 
-mv "$work_dir/$artifact_name" "$artifact_path"
-artifact_sha256="$(shasum -a 256 "$artifact_path" | awk '{print $1}')"
-printf '%s  %s\n' "$artifact_sha256" "$artifact_name" > "$checksum_path"
+artifact_sha256="$(shasum -a 256 "$work_dir/$artifact_name" | awk '{print $1}')"
+printf '%s  %s\n' "$artifact_sha256" "$artifact_name" > "$work_dir/$artifact_name.sha256"
 
-tar -xJf "$artifact_path" -C "$work_dir/verify"
+tar -xJf "$work_dir/$artifact_name" -C "$work_dir/verify"
 "$script_dir/validate.sh" --runtime "$work_dir/verify/.wine-runtime"
 
-artifact_size="$(wc -c < "$artifact_path" | tr -d ' ')"
+artifact_size="$(wc -c < "$work_dir/$artifact_name" | tr -d ' ')"
 jq -n \
   --argjson runtimeRevision "$runtime_revision" \
   --arg releaseTag "wine-runtime-r${runtime_revision}" \
@@ -94,6 +93,9 @@ jq -n \
     sizeBytes: $sizeBytes,
     sha256: $sha256
   }' > "$work_dir/artifact-lock.json"
+# Publish only after the staged archive has passed validation.
+mv "$work_dir/$artifact_name" "$artifact_path"
+mv "$work_dir/$artifact_name.sha256" "$checksum_path"
 mv "$work_dir/artifact-lock.json" "$artifact_lock"
 
 echo "Wine runtime artifact created:"
