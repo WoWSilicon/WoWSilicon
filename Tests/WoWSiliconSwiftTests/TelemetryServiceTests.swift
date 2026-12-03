@@ -50,6 +50,43 @@ final class TelemetryServiceTests: XCTestCase {
         }
     }
 
+    func testFailedConfigResponseDoesNotBecomeCachedConfiguration() async throws {
+        let stub = TelemetryHTTPStub(configStatusCode: 500, configBody: #"{"telemetry_enabled":false,"heartbeat_enabled":false,"heartbeat_interval_minutes":5,"launch_sample_rate":1,"heartbeat_sample_rate":1,"config_ttl_hours":24}"#)
+        let service = makeService(stub: stub)
+        service.setClientTelemetryEnabled(true)
+        let first = try XCTUnwrap(service.recordLaunch(prefs: enabledPrefs, context: context))
+        await first.value
+        let second = try XCTUnwrap(service.recordLaunch(prefs: enabledPrefs, context: context))
+        await second.value
+        let counts = await stub.requestCounts()
+        // Match the existing fallback behavior for unavailable configuration.
+        XCTAssertEqual(counts.config, 2)
+        XCTAssertEqual(counts.event, 2)
+    }
+
+    func testInvalidTimingOrSamplingConfigUsesExistingFallback() async throws {
+        let invalidFields: [(Int, Int, Double, Double)] = [
+            (Int.max, 24, 1, 1), (5, Int.max, 1, 1),
+            (-1, 24, 1, 1), (5, -1, 1, 1),
+            (5, 24, -0.5, 1), (5, 24, 1, 1.5)
+        ]
+        for (interval, ttl, launchRate, heartbeatRate) in invalidFields {
+            let body = """
+            {"telemetry_enabled":false,"heartbeat_enabled":false,"heartbeat_interval_minutes":\(interval),"launch_sample_rate":\(launchRate),"heartbeat_sample_rate":\(heartbeatRate),"config_ttl_hours":\(ttl)}
+            """
+            let stub = TelemetryHTTPStub(configStatusCode: 200, configBody: body)
+            let service = makeService(stub: stub)
+            service.setClientTelemetryEnabled(true)
+            for _ in 0..<2 {
+                let task = try XCTUnwrap(service.recordLaunch(prefs: enabledPrefs, context: context))
+                await task.value
+            }
+            let counts = await stub.requestCounts()
+            XCTAssertEqual(counts.config, 2)
+            XCTAssertEqual(counts.event, 2)
+        }
+    }
+
     func testRateLimitedEventAppliesBackoffBeforeNextEvent() async throws {
         for statusCode in [429, 503] {
             let stub = TelemetryHTTPStub(configStatusCode: 200, eventStatusCode: statusCode)
@@ -149,6 +186,7 @@ private actor TelemetryHTTPStub {
     private let configStatusCode: Int
     private let eventStatusCode: Int
     private let configDelayNanoseconds: UInt64
+    private let configBody: String
     private var configRequestCount = 0
     private var eventRequestCount = 0
     private var recordedEvents: [RecordedTelemetryEvent] = []
@@ -156,11 +194,13 @@ private actor TelemetryHTTPStub {
     init(
         configStatusCode: Int,
         eventStatusCode: Int = 202,
-        configDelayNanoseconds: UInt64 = 0
+        configDelayNanoseconds: UInt64 = 0,
+        configBody: String = #"{"telemetry_enabled":true,"heartbeat_enabled":true,"heartbeat_interval_minutes":5,"launch_sample_rate":1,"heartbeat_sample_rate":1,"config_ttl_hours":24}"#
     ) {
         self.configStatusCode = configStatusCode
         self.eventStatusCode = eventStatusCode
         self.configDelayNanoseconds = configDelayNanoseconds
+        self.configBody = configBody
     }
 
     func respond(to request: URLRequest) async throws -> TelemetryHTTPResult {
@@ -169,9 +209,7 @@ private actor TelemetryHTTPStub {
             if configDelayNanoseconds > 0 {
                 try await Task.sleep(nanoseconds: configDelayNanoseconds)
             }
-            let data = Data(
-                #"{"telemetry_enabled":true,"heartbeat_enabled":true,"heartbeat_interval_minutes":5,"launch_sample_rate":1,"heartbeat_sample_rate":1,"config_ttl_hours":24}"#.utf8
-            )
+            let data = Data(configBody.utf8)
             return TelemetryHTTPResult(
                 data: data,
                 statusCode: configStatusCode,
