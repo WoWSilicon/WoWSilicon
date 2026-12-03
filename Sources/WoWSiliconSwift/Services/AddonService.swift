@@ -220,8 +220,14 @@ enum AddonService {
     }
 
     static func delete(addon: AddonInfo) throws {
+        try delete(addon: addon, writeDeletionManifest: { data, url in
+            try data.write(to: url, options: .atomic)
+        })
+    }
+
+    static func delete(addon: AddonInfo, writeDeletionManifest: (Data, URL) throws -> Void) throws {
         if addon.isManagedRepository {
-            try deleteManagedRepository(addon)
+            try deleteManagedRepository(addon, writeDeletionManifest: writeDeletionManifest)
             return
         }
 
@@ -408,7 +414,10 @@ enum AddonService {
         )
     }
 
-    private static func deleteManagedRepository(_ addon: AddonInfo) throws {
+    private static func deleteManagedRepository(
+        _ addon: AddonInfo,
+        writeDeletionManifest: (Data, URL) throws -> Void
+    ) throws {
         guard let repositoryPath = addon.repositoryPath,
               let manifestPath = addon.manifestPath else {
             throw AddonServiceError.deleteFailed("Managed repository metadata is missing.")
@@ -421,13 +430,52 @@ enum AddonService {
         }
 
         let repository = manifest.repositories[index]
+        let fileManager = FileManager.default
+        let repositoryURL = URL(fileURLWithPath: repositoryPath, isDirectory: true)
+        let transactionID = UUID().uuidString
+        let addonStaging = addonsURL.appendingPathComponent(".wowsilicon-delete-\(transactionID)", isDirectory: true)
+        let repositoryStaging = repositoryURL.deletingLastPathComponent()
+            .appendingPathComponent(".wowsilicon-delete-\(transactionID)", isDirectory: true)
+        var stagingDirectories: [URL] = []
+        var moved: [(original: URL, staged: URL)] = []
         do {
-            try removeDeployments(repository.deployments, from: addonsURL)
-            try FileManager.default.removeItem(atPath: repositoryPath)
+            for directory in [addonStaging, repositoryStaging] {
+                try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+                stagingDirectories.append(directory)
+            }
+            for deployment in repository.deployments {
+                let original = addonsURL.appendingPathComponent(deployment.name, isDirectory: true)
+                guard itemExists(at: original) else { continue }
+                let staged = addonStaging.appendingPathComponent(deployment.name, isDirectory: true)
+                try fileManager.moveItem(at: original, to: staged)
+                moved.append((original, staged))
+            }
+            let stagedRepository = repositoryStaging.appendingPathComponent(repositoryURL.lastPathComponent, isDirectory: true)
+            try fileManager.moveItem(at: repositoryURL, to: stagedRepository)
+            moved.append((repositoryURL, stagedRepository))
             manifest.repositories.remove(at: index)
-            try saveManifest(manifest, at: manifestURL)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try writeDeletionManifest(encoder.encode(manifest), manifestURL)
         } catch {
+            var recoveryFailures: [String] = []
+            for item in moved.reversed() {
+                do {
+                    try fileManager.moveItem(at: item.staged, to: item.original)
+                } catch {
+                    recoveryFailures.append(item.staged.path)
+                }
+            }
+            for directory in stagingDirectories where !recoveryFailures.contains(where: { $0.hasPrefix(directory.path + "/") }) {
+                try? fileManager.removeItem(at: directory)
+            }
+            if !recoveryFailures.isEmpty {
+                throw AddonServiceError.deleteFailed("\(error.localizedDescription) Recovery files remain at: \(recoveryFailures.joined(separator: ", "))")
+            }
             throw AddonServiceError.deleteFailed(error.localizedDescription)
+        }
+        for directory in stagingDirectories {
+            try? fileManager.removeItem(at: directory)
         }
     }
 

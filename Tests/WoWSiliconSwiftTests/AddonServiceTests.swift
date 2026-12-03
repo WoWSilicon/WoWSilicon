@@ -102,6 +102,48 @@ final class AddonServiceTests: XCTestCase {
         XCTAssertTrue(installedTOC.contains("Managed copy"))
     }
 
+    func testFailedDeletionManifestWritePreservesInstalledRepository() throws {
+        let game = try makeGameDirectory()
+        let source = try makeGitRepository(named: "AddonPack")
+        try writeTOC(in: source.appendingPathComponent("Alpha"), addonName: "Alpha")
+        try writeTOC(in: source.appendingPathComponent("Beta"), addonName: "Beta")
+        try commitAll(in: source, message: "Initial addons")
+        try AddonService.install(from: source.absoluteString, gamePath: game.path)
+        let addon = try XCTUnwrap(AddonService.scanAddons(gamePath: game.path, checkUpdates: false, progress: nil).first)
+        let repository = URL(fileURLWithPath: try XCTUnwrap(addon.repositoryPath))
+        let manifest = URL(fileURLWithPath: try XCTUnwrap(addon.manifestPath))
+        let originalManifest = try Data(contentsOf: manifest)
+        let addons = game.appendingPathComponent("Interface/AddOns")
+        let alpha = addons.appendingPathComponent("Alpha")
+        let beta = addons.appendingPathComponent("Beta")
+        let originalLink = try FileManager.default.destinationOfSymbolicLink(atPath: alpha.path)
+        // Exercise both deployment forms and preserve local changes in the clone.
+        try FileManager.default.removeItem(at: beta)
+        try FileManager.default.copyItem(at: repository.appendingPathComponent("Beta"), to: beta)
+        try Data("local edit".utf8).write(to: beta.appendingPathComponent("local.txt"))
+        try Data("local checkout".utf8).write(to: repository.appendingPathComponent("local.txt"))
+        var reachedWrite = false
+        XCTAssertThrowsError(try AddonService.delete(addon: addon) { _, url in
+            reachedWrite = true
+            XCTAssertEqual(url, manifest)
+            throw CocoaError(.fileWriteNoPermission)
+        })
+        XCTAssertTrue(reachedWrite)
+        XCTAssertEqual(try Data(contentsOf: manifest), originalManifest)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: alpha.path), originalLink)
+        XCTAssertEqual(try Data(contentsOf: beta.appendingPathComponent("local.txt")), Data("local edit".utf8))
+        XCTAssertEqual(try Data(contentsOf: repository.appendingPathComponent("local.txt")), Data("local checkout".utf8))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: addons.path)), ["Alpha", "Beta"])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: manifest.deletingLastPathComponent().path)), ["AddonPack", "manifest.json"])
+        let scanned = try AddonService.scanAddons(gamePath: game.path, checkUpdates: false, progress: nil)
+        XCTAssertEqual(scanned.first?.localCommit, addon.localCommit)
+        guard let restored = scanned.first else { return }
+        try AddonService.delete(addon: restored)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repository.path))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: addons.path).isEmpty)
+        XCTAssertTrue(try AddonService.scanAddons(gamePath: game.path, checkUpdates: false, progress: nil).isEmpty)
+    }
+
     func testLegacyDirectGitAddonRemainsVisible() throws {
         let game = try makeGameDirectory()
         let legacy = game.appendingPathComponent("Interface/AddOns/LegacyAddon", isDirectory: true)
