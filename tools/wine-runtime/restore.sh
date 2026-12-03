@@ -30,14 +30,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for command in curl jq shasum tar; do
+for command in curl jq python3 shasum tar; do
   command -v "$command" >/dev/null 2>&1 || {
     echo "Required restore command not found: $command" >&2
     exit 1
   }
 done
 
-[[ ! -e "$runtime" ]] || {
+[[ ! -e "$runtime" && ! -L "$runtime" ]] || {
   echo "Wine runtime destination already exists: $runtime" >&2
   exit 1
 }
@@ -49,9 +49,13 @@ expected_sha256="$(jq -er '.sha256 | strings' "$artifact_lock")"
 download_url="https://github.com/$repository/releases/download/$release_tag/$asset_name"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/wowsilicon-runtime-restore.XXXXXX")"
 archive="$work_dir/$asset_name"
+staging_dir=""
 
 cleanup() {
   rm -rf "$work_dir"
+  if [[ -n "$staging_dir" ]]; then
+    rm -rf "$staging_dir"
+  fi
 }
 trap cleanup EXIT
 
@@ -76,8 +80,30 @@ archive_root="$(tar -tJf "$archive" | sed -n '1p')"
   exit 1
 }
 
-mkdir -p "$runtime"
-tar -xJf "$archive" --strip-components 1 -C "$runtime"
-"$script_dir/validate.sh" --runtime "$runtime"
+runtime_parent="$(dirname "$runtime")"
+mkdir -p "$runtime_parent"
+runtime_parent="$(cd "$runtime_parent" && pwd)"
+runtime="$runtime_parent/$(basename "$runtime")"
+staging_dir="$(mktemp -d "$runtime_parent/.wowsilicon-runtime-stage.XXXXXX")"
+staged_runtime="$staging_dir/runtime"
+mkdir "$staged_runtime"
+tar -xJf "$archive" --strip-components 1 -C "$staged_runtime"
+"$script_dir/validate.sh" --runtime "$staged_runtime"
+
+# macOS rename with RENAME_EXCL publishes atomically without replacing an
+# existing destination (even an empty directory created during validation).
+python3 - "$staged_runtime" "$runtime" <<'PY'
+import ctypes
+import os
+import sys
+
+rename = ctypes.CDLL(None, use_errno=True).renamex_np
+rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+rename.restype = ctypes.c_int
+RENAME_EXCL = 0x00000004
+if rename(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), RENAME_EXCL):
+    error = ctypes.get_errno()
+    sys.exit(f"Unable to publish Wine runtime: {os.strerror(error)}")
+PY
 
 echo "Restored Wine runtime $release_tag at $runtime"
