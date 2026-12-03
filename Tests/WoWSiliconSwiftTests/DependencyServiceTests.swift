@@ -41,6 +41,18 @@ final class DependencyServiceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(directory).path))
     }
 
+    func testVisualCppTemporaryDirectoryIsRemovedOnCancellation() throws {
+        var directory: URL?
+        XCTAssertThrowsError(try DependencyService.withVisualCppTemporaryDirectory { temporary in
+            directory = temporary
+            try Data("fixture".utf8).write(to: temporary.appendingPathComponent("vc_redist.x86.exe"))
+            throw CancellationError()
+        } as Void) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(directory).path))
+    }
+
     func testRosettaProbeTreatsSuccessfulX86ExecutionAsInstalled() {
         XCTAssertTrue(DependencyService.rosettaProbeIndicatesInstalled(exitCode: 0))
     }
