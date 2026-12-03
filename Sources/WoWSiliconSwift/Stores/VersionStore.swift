@@ -61,12 +61,14 @@ struct VersionStore {
 
         manager.ensureDefaults()
 
-        if mergedFromLegacy {
+        if mergedFromLegacy && !decodeFailed {
             do {
                 try save(manager: manager)
             } catch {
                 warnings.append("Failed to persist merged preferences: \(error.localizedDescription)")
             }
+        } else if mergedFromLegacy {
+            warnings.append("Recovered legacy preferences in memory; the unreadable versions.json was left unchanged.")
         }
 
         return LoadResult(
@@ -93,8 +95,21 @@ struct VersionStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(managerToSave)
-        if (try? Data(contentsOf: fileURL)) == data {
-            return
+        if fileManager.fileExists(atPath: fileURL.path) {
+            let existing = try Data(contentsOf: fileURL)
+            if existing == data { return }
+            if (try? JSONDecoder().decode(VersionManager.self, from: existing)) == nil {
+                // Preserve the original bytes before replacing an unreadable configuration.
+                // Profiles may contain private environment values.
+                let recoveryDirectory = directoryURL.appendingPathComponent("versions-recovery-\(UUID().uuidString)", isDirectory: true)
+                try fileManager.createDirectory(at: recoveryDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                do {
+                    try existing.write(to: recoveryDirectory.appendingPathComponent(fileName), options: .atomic)
+                } catch {
+                    try? fileManager.removeItem(at: recoveryDirectory)
+                    throw error
+                }
+            }
         }
         try data.write(to: fileURL, options: .atomic)
     }
