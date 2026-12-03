@@ -193,14 +193,46 @@ enum DependencyService {
         let prefixURL = WineRegistrySupport.winePrefixURL()
         try FileManager.default.createDirectory(at: prefixURL, withIntermediateDirectories: true)
 
+        try withVisualCppTemporaryDirectory { directory in
+            try installVisualCppRuntime(
+                prefixURL: prefixURL,
+                wineExecutable: wineExecutable,
+                customVariables: customVariables,
+                directory: directory
+            )
+        }
+    }
+
+    static func withVisualCppTemporaryDirectory<T>(_ operation: (URL) throws -> T) throws -> T {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory
+            .appendingPathComponent("WoWSilicon-VisualCpp-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(
+            at: directory,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? fileManager.removeItem(at: directory) }
+        return try operation(directory)
+    }
+
+    private static func installVisualCppRuntime(
+        prefixURL: URL,
+        wineExecutable: String,
+        customVariables: String,
+        directory: URL
+    ) throws {
         try applyVisualCppOverrides(
             prefixURL: prefixURL,
             wineExecutable: wineExecutable,
-            customVariables: customVariables
+            customVariables: customVariables,
+            directory: directory
         )
 
-        let x86InstallerURL = try downloadVisualCppRedistributable(from: visualCppX86RedistURL, name: "vc_redist.x86.exe")
-        defer { try? FileManager.default.removeItem(at: x86InstallerURL) }
+        let x86InstallerURL = try downloadVisualCppRedistributable(
+            from: visualCppX86RedistURL,
+            to: directory.appendingPathComponent("vc_redist.x86.exe")
+        )
         try runInstaller(
             installerURL: x86InstallerURL,
             prefixURL: prefixURL,
@@ -209,8 +241,10 @@ enum DependencyService {
         )
 
         if isWin64Prefix(prefixURL: prefixURL) {
-            let x64InstallerURL = try downloadVisualCppRedistributable(from: visualCppX64RedistURL, name: "vc_redist.x64.exe")
-            defer { try? FileManager.default.removeItem(at: x64InstallerURL) }
+            let x64InstallerURL = try downloadVisualCppRedistributable(
+                from: visualCppX64RedistURL,
+                to: directory.appendingPathComponent("vc_redist.x64.exe")
+            )
             try runInstaller(
                 installerURL: x64InstallerURL,
                 prefixURL: prefixURL,
@@ -276,11 +310,9 @@ enum DependencyService {
         }
     }
 
-    private static func downloadVisualCppRedistributable(from sourceURL: URL, name: String) throws -> URL {
+    private static func downloadVisualCppRedistributable(from sourceURL: URL, to destination: URL) throws -> URL {
         do {
             let data = try Data(contentsOf: sourceURL)
-            let destination = FileManager.default.temporaryDirectory
-                .appendingPathComponent(name, isDirectory: false)
             try data.write(to: destination, options: .atomic)
             return destination
         } catch {
@@ -321,9 +353,10 @@ enum DependencyService {
     private static func applyVisualCppOverrides(
         prefixURL: URL,
         wineExecutable: String,
-        customVariables: String
+        customVariables: String,
+        directory: URL
     ) throws {
-        let regURL = FileManager.default.temporaryDirectory
+        let regURL = directory
             .appendingPathComponent("wowsilicon-vcrun2022-overrides.reg", isDirectory: false)
         let overrideLines = overrideDLLs
             .map { #""*\#($0)"="native,builtin""# }
@@ -336,7 +369,6 @@ enum DependencyService {
         """
 
         try regContent.write(to: regURL, atomically: true, encoding: .unicode)
-        defer { try? FileManager.default.removeItem(at: regURL) }
 
         let result: ProcessRunResult
         do {
