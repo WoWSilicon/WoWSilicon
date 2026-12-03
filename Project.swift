@@ -4,7 +4,7 @@ let project = Project(
     name: "WoWSilicon",
     organizationName: "com.wowsilicon",
     packages: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.1")
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1")
     ],
     options: .options(
         automaticSchemesOptions: .enabled(
