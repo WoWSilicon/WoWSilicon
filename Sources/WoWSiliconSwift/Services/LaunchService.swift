@@ -50,6 +50,8 @@ enum LaunchServiceError: LocalizedError {
     case patchNotApplied
     case wdbCleanupFailed(String)
     case processLaunchFailed(String)
+    case installerExited(Int32)
+    case installerTerminated(Int32)
     case appleScriptFailed(String)
     case versionMismatch(String, String)
 
@@ -77,6 +79,10 @@ enum LaunchServiceError: LocalizedError {
             return "Could not clear the WDB cache before launch. \(reason)"
         case .processLaunchFailed(let reason):
             return reason
+        case .installerExited(let status):
+            return "The launcher installer exited with code \(status)."
+        case .installerTerminated(let signal):
+            return "The launcher installer was terminated by signal \(signal)."
         case .appleScriptFailed(let reason):
             return "Failed to launch in Terminal: \(reason)"
         case .versionMismatch(let base, let tweaked):
@@ -525,12 +531,19 @@ final class LaunchService: @unchecked Sendable {
             customVariables: version.settings.environmentVariables
         )
 
-        process.terminationHandler = { [weak self] _ in
+        process.terminationHandler = { [weak self] terminatedProcess in
+            let result: Result<Void, LaunchServiceError>
+            if terminatedProcess.terminationReason == .uncaughtSignal {
+                result = .failure(.installerTerminated(terminatedProcess.terminationStatus))
+            } else if terminatedProcess.terminationStatus != 0 {
+                result = .failure(.installerExited(terminatedProcess.terminationStatus))
+            } else {
+                result = .success(())
+            }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.untrackProcess(process)
-                self.processDidTerminate?()
-                completion(.success(()))
+                self?.untrackProcess(terminatedProcess)
+                self?.processDidTerminate?()
+                completion(result)
             }
         }
 
