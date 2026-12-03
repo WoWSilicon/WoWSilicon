@@ -256,7 +256,9 @@ final class TelemetryService {
             return nil
         }
 
-        guard let config = try? JSONDecoder().decode(TelemetryConfig.self, from: result.data) else {
+        guard (200..<300).contains(result.statusCode),
+              let config = try? JSONDecoder().decode(TelemetryConfig.self, from: result.data),
+              config.hasValidTimingAndSampling else {
             return cachedConfig ?? .fallback
         }
 
@@ -306,6 +308,14 @@ private struct TelemetryConfig: Decodable, Sendable {
     let heartbeatSampleRate: Double
     let launchSampleRate: Double
     let configTTLHours: Int
+
+    var hasValidTimingAndSampling: Bool {
+        // Validate before converting the server's integer intervals to seconds.
+        (0...Int.max / 60).contains(heartbeatIntervalMinutes)
+            && (0...Int.max / 3600).contains(configTTLHours)
+            && (0.0...1.0).contains(heartbeatSampleRate)
+            && (0.0...1.0).contains(launchSampleRate)
+    }
 
     static let fallback = TelemetryConfig(
         telemetryEnabled: true,
