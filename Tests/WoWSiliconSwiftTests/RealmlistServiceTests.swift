@@ -161,6 +161,22 @@ final class RealmlistServiceTests: XCTestCase {
         XCTAssertFalse(removed.contains("WoWSilicon:"))
     }
 
+    func testWindowsLineEndingsPreserveNamesAndFileFormatting() {
+        let original = "# WoWSilicon: First Realm\r\nset realmlist first.example.test\r\n\r\nSET locale enUS\r\n"
+        let first = RealmlistService.servers(in: original)[0]
+        XCTAssertEqual(first.name, "First Realm")
+
+        let added = RealmlistService.addingServer(name: "Second Realm", address: "second.example.test", to: original)
+        XCTAssertEqual(added, "# WoWSilicon: First Realm\r\n#set realmlist first.example.test\r\n\r\nSET locale enUS\r\n# WoWSilicon: Second Realm\r\nset realmlist second.example.test\r\n")
+        let second = RealmlistService.servers(in: added)[1]
+        XCTAssertEqual(second.name, "Second Realm")
+
+        let edited = RealmlistService.updatingServer(id: second.id, name: "Renamed Realm", address: "new.example.test", in: added)
+        XCTAssertEqual(edited, added.replacingOccurrences(of: "Second Realm", with: "Renamed Realm").replacingOccurrences(of: "second.example.test", with: "new.example.test"))
+        let removed = RealmlistService.removingServer(id: second.id, from: edited)
+        XCTAssertEqual(removed, original)
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("WoWSiliconSwiftTests-\(UUID().uuidString)", isDirectory: true)

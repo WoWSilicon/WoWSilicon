@@ -77,12 +77,12 @@ struct RealmlistService {
     }
 
     static func activatingServer(id: Int, in content: String) -> String {
-        var lines = content.components(separatedBy: .newlines)
+        var lines = splitLines(content)
         for parsed in parsedServers(in: content) {
             let prefix = parsed.server.id == id ? "" : "#"
             lines[parsed.server.id] = "\(prefix)set realmlist \(parsed.server.address)"
         }
-        return lines.joined(separator: "\n")
+        return lines.joined(separator: lineSeparator(in: content))
     }
 
     static func addingServer(name: String, address: String, to content: String) -> String {
@@ -90,14 +90,15 @@ struct RealmlistService {
         let cleanAddress = normalizedAddress(address)
         guard !cleanAddress.isEmpty else { return content }
 
+        let separator = lineSeparator(in: content)
         var updated = content
-        if !updated.isEmpty && !updated.hasSuffix("\n") {
-            updated.append("\n")
+        if !updated.isEmpty && updated.last?.isNewline != true {
+            updated.append(separator)
         }
         if !cleanName.isEmpty {
-            updated.append("# WoWSilicon: \(cleanName)\n")
+            updated.append("# WoWSilicon: \(cleanName)\(separator)")
         }
-        updated.append("#set realmlist \(cleanAddress)\n")
+        updated.append("#set realmlist \(cleanAddress)\(separator)")
 
         guard let added = servers(in: updated).last else { return updated }
         return activatingServer(id: added.id, in: updated)
@@ -112,7 +113,7 @@ struct RealmlistService {
         let cleanAddress = normalizedAddress(address)
         guard !cleanAddress.isEmpty else { return content }
 
-        var lines = content.components(separatedBy: .newlines)
+        var lines = splitLines(content)
         var serverLine = parsed.server.id
         if let nameLine = parsed.nameLine {
             if cleanName.isEmpty {
@@ -127,7 +128,7 @@ struct RealmlistService {
         }
 
         lines[serverLine] = "\(parsed.server.isActive ? "" : "#")set realmlist \(cleanAddress)"
-        return lines.joined(separator: "\n")
+        return lines.joined(separator: lineSeparator(in: content))
     }
 
     static func removingServer(id: Int, from content: String) -> String {
@@ -135,13 +136,13 @@ struct RealmlistService {
             return content
         }
 
-        var lines = content.components(separatedBy: .newlines)
+        var lines = splitLines(content)
         lines.remove(at: parsed.server.id)
         if let nameLine = parsed.nameLine {
             lines.remove(at: nameLine)
         }
 
-        var updated = lines.joined(separator: "\n")
+        var updated = lines.joined(separator: lineSeparator(in: content))
         let remaining = servers(in: updated)
         if parsed.server.isActive, !remaining.isEmpty, !remaining.contains(where: \.isActive) {
             updated = activatingServer(id: remaining[0].id, in: updated)
@@ -161,8 +162,17 @@ struct RealmlistService {
         let nameLine: Int?
     }
 
+    private static func splitLines(_ content: String) -> [String] {
+        // Swift treats CRLF as one Character, unlike CharacterSet.newlines.
+        content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    }
+
+    private static func lineSeparator(in content: String) -> String {
+        content.first(where: \.isNewline).map(String.init) ?? "\n"
+    }
+
     private static func parsedServers(in content: String) -> [ParsedServer] {
-        let lines = content.components(separatedBy: .newlines)
+        let lines = splitLines(content)
         var result: [ParsedServer] = []
 
         for (index, line) in lines.enumerated() {
@@ -212,7 +222,7 @@ struct RealmlistService {
     }
 
     private static func extractRealmValue(from content: String) -> String? {
-        for line in content.components(separatedBy: .newlines) {
+        for line in splitLines(content) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             let lowercased = trimmed.lowercased()
             guard lowercased.hasPrefix("set realmlist") else { continue }
