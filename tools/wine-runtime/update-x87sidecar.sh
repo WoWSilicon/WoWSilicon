@@ -76,13 +76,11 @@ binary="$work_dir/x87sidecar"
 }
 binary_sha256="$(shasum -a 256 "$binary" | awk '{print $1}')"
 
-mkdir -p "$destination_dir"
-install -m 0755 "$binary" "$destination_dir/x87sidecar"
 curl -fsSL "https://raw.githubusercontent.com/athei/x87sidecar/$release_tag/LICENSE" \
-  -o "$destination_dir/LICENSE"
-printf '%s\n' "$release_tag" > "$destination_dir/VERSION"
+  -o "$work_dir/LICENSE"
+printf '%s\n' "$release_tag" > "$work_dir/VERSION"
 
-python3 - "$lock_file" "$release_tag" "$asset_name" "$actual_asset_sha256" "$binary_sha256" <<'PYEOF'
+python3 - "$work_dir/x87sidecar-lock.json" "$release_tag" "$asset_name" "$actual_asset_sha256" "$binary_sha256" <<'PYEOF'
 import json
 import pathlib
 import sys
@@ -97,6 +95,13 @@ data = {
 }
 pathlib.Path(path).write_text(json.dumps(data, indent=2) + "\n")
 PYEOF
+
+# Complete downloads and metadata preparation before replacing bundled files.
+mkdir -p "$destination_dir"
+install -m 0755 "$binary" "$destination_dir/x87sidecar"
+install -m 0644 "$work_dir/LICENSE" "$destination_dir/LICENSE"
+install -m 0644 "$work_dir/VERSION" "$destination_dir/VERSION"
+install -m 0644 "$work_dir/x87sidecar-lock.json" "$lock_file"
 
 echo "Bundled x87sidecar $release_tag"
 echo "  asset:  $actual_asset_sha256"
