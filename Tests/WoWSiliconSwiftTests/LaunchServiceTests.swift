@@ -143,6 +143,40 @@ final class LaunchServiceTests: XCTestCase {
         }
     }
 
+    func testLauncherInstallerReportsActualExitStatus() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WoWSiliconInstallerTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wine = root.appendingPathComponent("bin/wine")
+        try FileManager.default.createDirectory(at: wine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let installer = root.appendingPathComponent("fixture.exe")
+        try Data().write(to: installer)
+        let key = BundledWineRuntime.environmentOverride
+        let previous = ProcessInfo.processInfo.environment[key]
+        setenv(key, root.path, 1)
+        defer {
+            if let previous { setenv(key, previous, 1) } else { unsetenv(key) }
+        }
+
+        for status in [0, 7, 126] {
+            try "#!/bin/sh\nexit \(status)\n".write(to: wine, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wine.path)
+            let finished = expectation(description: "Installer exit \(status)")
+            LaunchService.shared.launchInstaller(installerURL: installer, version: VersionManager.genericD3D9Template) { result in
+                XCTAssertTrue(Thread.isMainThread)
+                switch result {
+                case .success:
+                    XCTAssertEqual(status, 0, "Nonzero installer exit must not be reported as success")
+                case .failure(let error):
+                    XCTAssertNotEqual(status, 0)
+                    XCTAssertTrue(error.localizedDescription.contains(String(status)))
+                }
+                finished.fulfill()
+            }
+            wait(for: [finished], timeout: 5)
+        }
+    }
+
     func testShortcutGenerationDoesNotRewriteD3D9DLL() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("WoWSiliconLaunchServiceTests-\(UUID().uuidString)", isDirectory: true)
