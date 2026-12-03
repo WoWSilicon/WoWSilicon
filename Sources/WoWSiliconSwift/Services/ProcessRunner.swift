@@ -1,8 +1,10 @@
 import Foundation
+import Darwin
 
 enum ProcessRunnerError: LocalizedError {
     case timedOut(TimeInterval)
     case launchFailed(String)
+    case terminationFailed
 
     var errorDescription: String? {
         switch self {
@@ -10,6 +12,8 @@ enum ProcessRunnerError: LocalizedError {
             return "Process timed out after \(Int(seconds)) seconds."
         case .launchFailed(let reason):
             return reason
+        case .terminationFailed:
+            return "Process did not exit after termination."
         }
     }
 }
@@ -36,6 +40,7 @@ enum ProcessRunner {
         currentDirectory: URL? = nil,
         timeout: TimeInterval? = nil
     ) throws -> ProcessRunResult {
+        try Task.checkCancellation()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
@@ -87,20 +92,7 @@ enum ProcessRunner {
             throw ProcessRunnerError.launchFailed(error.localizedDescription)
         }
 
-        if let timeout {
-            let result = semaphore.wait(timeout: .now() + timeout)
-            if result == .timedOut {
-                process.terminate()
-                usleep(500_000)
-                if process.isRunning {
-                    kill(process.processIdentifier, SIGKILL)
-                }
-                process.waitUntilExit()
-                throw ProcessRunnerError.timedOut(timeout)
-            }
-        } else {
-            semaphore.wait()
-        }
+        try awaitExit(process, semaphore: semaphore, timeout: timeout)
 
         try? stdoutHandle.close()
         try? stderrHandle.close()
@@ -124,6 +116,7 @@ enum ProcessRunner {
         timeout: TimeInterval? = nil,
         maximumOutputBytes: Int = 1_048_576
     ) throws -> ProcessRunResult {
+        try Task.checkCancellation()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
@@ -141,17 +134,20 @@ enum ProcessRunner {
 
         let stdoutCapture = BoundedOutputCapture(maximumBytes: maximumOutputBytes)
         let stderrCapture = BoundedOutputCapture(maximumBytes: maximumOutputBytes)
-        let captureGroup = DispatchGroup()
-
-        captureGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            stdoutCapture.readToEnd(from: stdoutPipe.fileHandleForReading)
-            captureGroup.leave()
+        let stdoutRead = stdoutPipe.fileHandleForReading
+        let stderrRead = stderrPipe.fileHandleForReading
+        defer {
+            try? stdoutRead.close()
+            try? stderrRead.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
         }
-        captureGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            stderrCapture.readToEnd(from: stderrPipe.fileHandleForReading)
-            captureGroup.leave()
+        for handle in [stdoutRead, stderrRead] {
+            let fd = handle.fileDescriptor
+            let flags = fcntl(fd, F_GETFL)
+            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+                throw ProcessRunnerError.launchFailed("Unable to configure nonblocking process output.")
+            }
         }
 
         let semaphore = DispatchSemaphore(value: 0)
@@ -164,50 +160,90 @@ enum ProcessRunner {
         } catch {
             try? stdoutPipe.fileHandleForWriting.close()
             try? stderrPipe.fileHandleForWriting.close()
-            captureGroup.wait()
             throw ProcessRunnerError.launchFailed(error.localizedDescription)
         }
 
-        if let timeout {
-            let result = semaphore.wait(timeout: .now() + timeout)
-            if result == .timedOut {
-                process.terminate()
-                usleep(500_000)
-                if process.isRunning {
-                    kill(process.processIdentifier, SIGKILL)
-                }
-                process.waitUntilExit()
-                captureGroup.wait()
-                throw ProcessRunnerError.timedOut(timeout)
-            }
-        } else {
-            semaphore.wait()
+        try awaitExit(process, semaphore: semaphore, timeout: timeout) {
+            // Limit each drain so a continuously writing child cannot starve the deadline.
+            let readStdout = stdoutCapture.drain(from: stdoutRead, maximumChunks: 16)
+            let readStderr = stderrCapture.drain(from: stderrRead, maximumChunks: 16)
+            return readStdout || readStderr
         }
-
-        captureGroup.wait()
+        // All direct-child writes are now complete. Drain available data, but do not
+        // wait for EOF from a descendant that inherited either output descriptor.
+        stdoutCapture.drain(from: stdoutRead, maximumChunks: 128)
+        stderrCapture.drain(from: stderrRead, maximumChunks: 128)
         return ProcessRunResult(
             exitCode: process.terminationStatus,
             stdout: stdoutCapture.string,
             stderr: stderrCapture.string
         )
     }
+
+    private static func awaitExit(
+        _ process: Process,
+        semaphore: DispatchSemaphore,
+        timeout: TimeInterval?,
+        drain: () -> Bool = { false }
+    ) throws {
+        let deadline = timeout.map { DispatchTime.now() + max(0, $0) }
+        while true {
+            let readOutput = drain()
+            if semaphore.wait(timeout: .now()) == .success { return }
+            let cancelled = Task<Never, Never>.isCancelled
+            if cancelled || deadline.map({ DispatchTime.now() >= $0 }) == true {
+                try terminate(process, semaphore: semaphore)
+                if cancelled { throw CancellationError() }
+                throw ProcessRunnerError.timedOut(timeout ?? 0)
+            }
+            if readOutput { continue }
+            let nextCheck = DispatchTime.now() + .milliseconds(10)
+            if semaphore.wait(timeout: min(deadline ?? nextCheck, nextCheck)) == .success { return }
+        }
+    }
+
+    private static func terminate(_ process: Process, semaphore: DispatchSemaphore) throws {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        // Foundation creates a separate process group on macOS. Verify that
+        // ownership before signalling the group; never signal the caller's group.
+        let target = getpgid(pid) == pid ? -pid : pid
+        _ = kill(target, SIGTERM)
+        let exited = semaphore.wait(timeout: .now() + .milliseconds(500)) == .success
+        if target < 0 || (!exited && process.isRunning) {
+            _ = kill(target, SIGKILL)
+        }
+        if !exited && semaphore.wait(timeout: .now() + .seconds(1)) != .success && process.isRunning {
+            throw ProcessRunnerError.terminationFailed
+        }
+    }
 }
 
-private final class BoundedOutputCapture: @unchecked Sendable {
+private final class BoundedOutputCapture {
     private let maximumBytes: Int
     private var data = Data()
+    private var buffer = [UInt8](repeating: 0, count: 16_384)
 
     init(maximumBytes: Int) {
         self.maximumBytes = max(0, maximumBytes)
     }
 
-    func readToEnd(from handle: FileHandle) {
-        while let chunk = try? handle.read(upToCount: 16_384), !chunk.isEmpty {
+    @discardableResult
+    func drain(from handle: FileHandle, maximumChunks: Int) -> Bool {
+        var readOutput = false
+        for _ in 0..<maximumChunks {
+            let count = buffer.withUnsafeMutableBytes { bytes in
+                Darwin.read(handle.fileDescriptor, bytes.baseAddress, bytes.count)
+            }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { break }
+            readOutput = true
             let remainingBytes = maximumBytes - data.count
             if remainingBytes > 0 {
-                data.append(chunk.prefix(remainingBytes))
+                data.append(contentsOf: buffer.prefix(min(count, remainingBytes)))
             }
         }
+        return readOutput
     }
 
     var string: String {
