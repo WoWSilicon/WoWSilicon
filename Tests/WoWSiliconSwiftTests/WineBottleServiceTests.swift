@@ -71,6 +71,55 @@ final class WineBottleServiceTests: XCTestCase {
         )
     }
 
+    func testMigrationPreservesDestinationPopulatedDuringCopy() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let legacy = WineBottleService.legacyBottleURL(homeDirectory: home)
+        let destination = WineBottleService.defaultBottleURL(homeDirectory: home)
+        try createBottle(at: legacy)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let marker = destination.appendingPathComponent("new-file.txt")
+        let manager = DestinationPopulatingFileManager(marker: marker)
+
+        XCTAssertThrowsError(try WineBottleService.copyLegacyBottle(
+            homeDirectory: home, fileManager: manager
+        )) { error in
+            guard case WineBottleServiceError.destinationAlreadyExists = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "new data")
+        XCTAssertTrue(WineBottleService.isWineBottle(at: legacy))
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: home.path)
+            .contains { $0.hasPrefix(".WoWSilicon-migration-") })
+    }
+
+    func testMigrationPreservesSymlinkCreatedDuringCopy() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let legacy = WineBottleService.legacyBottleURL(homeDirectory: home)
+        let destination = WineBottleService.defaultBottleURL(homeDirectory: home)
+        let target = home.appendingPathComponent("other", isDirectory: true)
+        try createBottle(at: legacy)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let marker = target.appendingPathComponent("marker")
+        try Data("preserved".utf8).write(to: marker)
+        let manager = DestinationLinkingFileManager(destination: destination, target: target)
+
+        XCTAssertThrowsError(try WineBottleService.copyLegacyBottle(
+            homeDirectory: home, fileManager: manager
+        )) { error in
+            guard case WineBottleServiceError.destinationAlreadyExists = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: destination.path), target.path)
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "preserved")
+        XCTAssertTrue(WineBottleService.isWineBottle(at: legacy))
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: home.path)
+            .contains { $0.hasPrefix(".WoWSilicon-migration-") })
+    }
+
     func testSelectionRejectsHomeAndUnrelatedNonemptyDirectory() throws {
         let home = temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -246,6 +295,36 @@ final class WineBottleServiceTests: XCTestCase {
             withIntermediateDirectories: true
         )
         try Data("registry".utf8).write(to: url.appendingPathComponent("system.reg"))
+    }
+}
+
+private final class DestinationLinkingFileManager: FileManager, @unchecked Sendable {
+    let destination: URL
+    let target: URL
+
+    init(destination: URL, target: URL) {
+        self.destination = destination
+        self.target = target
+        super.init()
+    }
+
+    override func copyItem(at srcURL: URL, to dstURL: URL) throws {
+        try super.copyItem(at: srcURL, to: dstURL)
+        try createSymbolicLink(at: destination, withDestinationURL: target)
+    }
+}
+
+private final class DestinationPopulatingFileManager: FileManager, @unchecked Sendable {
+    let marker: URL
+
+    init(marker: URL) {
+        self.marker = marker
+        super.init()
+    }
+
+    override func copyItem(at srcURL: URL, to dstURL: URL) throws {
+        try super.copyItem(at: srcURL, to: dstURL)
+        try Data("new data".utf8).write(to: marker)
     }
 }
 

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum WineBottleServiceError: LocalizedError {
     case unsafeLocation(String)
@@ -121,10 +122,15 @@ enum WineBottleService {
         let temporary = parent.appendingPathComponent(".WoWSilicon-migration-\(UUID().uuidString)", isDirectory: true)
         defer { try? fileManager.removeItem(at: temporary) }
         try fileManager.copyItem(at: source, to: temporary)
-        if fileManager.fileExists(atPath: destination.path) {
-            try fileManager.removeItem(at: destination)
+        // Atomically replace an empty directory, but never recursively remove
+        // a destination that another process may have populated during copying.
+        if rename(temporary.path, destination.path) != 0 {
+            let code = errno
+            if code == ENOTEMPTY || code == EEXIST || code == ENOTDIR || code == EISDIR {
+                throw WineBottleServiceError.destinationAlreadyExists(destination.path)
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
         }
-        try fileManager.moveItem(at: temporary, to: destination)
         return destination
     }
 
