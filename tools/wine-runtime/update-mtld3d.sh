@@ -181,7 +181,9 @@ fi
 echo ""
 echo "Updating runtime-lock.json ..."
 
-python3 - "$manifest" "$release_tag" "$checksums_file" <<'PYEOF'
+staged_manifest="$work_dir/runtime-lock.json"
+cp "$manifest" "$staged_manifest"
+python3 - "$staged_manifest" "$release_tag" "$checksums_file" <<'PYEOF'
 import sys, json, pathlib
 
 manifest_path, new_tag, checksums_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -202,12 +204,12 @@ for entry in data['overlays']['mtld3d']:
 pathlib.Path(manifest_path).write_text(json.dumps(data, indent=2) + '\n')
 PYEOF
 
-echo "  ✓ runtime-lock.json updated (mtld3d version: $release_tag)"
-
 # ---------------------------------------------------------------------------
 # Copy new binaries into .wine-runtime
 # ---------------------------------------------------------------------------
 if $skip_assemble; then
+  mv "$staged_manifest" "$manifest"
+  echo "  ✓ runtime-lock.json updated (mtld3d version: $release_tag)"
   echo ""
   echo "Skipping .wine-runtime update (--skip-assemble)."
   echo "Re-run assemble.sh manually to rebuild the runtime from scratch."
@@ -215,6 +217,8 @@ if $skip_assemble; then
 fi
 
 if [[ ! -d "$runtime_dir" ]]; then
+  mv "$staged_manifest" "$manifest"
+  echo "  ✓ runtime-lock.json updated (mtld3d version: $release_tag)"
   echo ""
   echo "No .wine-runtime directory found; skipping in-place binary update."
   echo "Run tools/wine-runtime/assemble.sh to build the runtime from scratch."
@@ -223,18 +227,32 @@ fi
 
 echo ""
 echo "Updating .wine-runtime in place ..."
+# Prepare every overlay before replacing any installed files.
+staged_runtime="$work_dir/runtime"
+overlay_entries="$(jq -er '.overlays.mtld3d[] | [.source, .destination] | @tsv' "$staged_manifest")"
 while IFS=$'\t' read -r rel_source rel_dest; do
   src="$extract_dir/$rel_source"
-  dst="$runtime_dir/$rel_dest"
+  dst="$staged_runtime/$rel_dest"
   mkdir -p "$(dirname "$dst")"
   cp -pX "$src" "$dst"
+done <<<"$overlay_entries"
+
+mkdir -p "$staged_runtime/share/wowsilicon"
+cp "$staged_manifest" "$staged_runtime/share/wowsilicon/runtime-lock.json"
+
+while IFS=$'\t' read -r rel_source rel_dest; do
+  dst="$runtime_dir/$rel_dest"
+  mkdir -p "$(dirname "$dst")"
+  mv "$staged_runtime/$rel_dest" "$dst"
   echo "  ✓ $rel_dest"
-done < <(jq -r '.overlays.mtld3d[] | [.source, .destination] | @tsv' "$manifest")
+done <<<"$overlay_entries"
 
 # Keep the embedded manifest copy in sync so validate.sh stays happy
 mkdir -p "$runtime_dir/share/wowsilicon"
-cp "$manifest" "$runtime_dir/share/wowsilicon/runtime-lock.json"
+mv "$staged_runtime/share/wowsilicon/runtime-lock.json" "$runtime_dir/share/wowsilicon/runtime-lock.json"
 echo "  ✓ share/wowsilicon/runtime-lock.json"
+mv "$staged_manifest" "$manifest"
+echo "  ✓ runtime-lock.json updated (mtld3d version: $release_tag)"
 
 echo ""
 echo "mtld3d updated to $release_tag"
