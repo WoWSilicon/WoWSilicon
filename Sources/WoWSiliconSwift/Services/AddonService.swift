@@ -233,6 +233,12 @@ enum AddonService {
     }
 
     static func install(from urlString: String, gamePath: String?) throws {
+        try install(from: urlString, gamePath: gamePath, writeManifest: { data, url in
+            try data.write(to: url, options: .atomic)
+        })
+    }
+
+    static func install(from urlString: String, gamePath: String?, writeManifest: (Data, URL) throws -> Void) throws {
         let paths = try paths(for: gamePath)
         let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let remoteURL = URL(string: trimmedURL),
@@ -264,28 +270,23 @@ enum AddonService {
             }
 
             let repositoryID = UUID().uuidString
-            let deployments = try deploy(
+            _ = try deploy(
                 addonDirectories,
                 from: repositoryURL,
                 to: paths.addons,
                 replacing: [],
                 repositoryID: repositoryID,
                 manifest: manifest
-            )
-            let repository = ManagedRepository(
-                id: repositoryID,
-                name: repositoryName,
-                remoteURL: trimmedURL,
-                directoryName: directoryName,
-                deployments: deployments
-            )
-            manifest.repositories.append(repository)
-
-            do {
-                try saveManifest(manifest, at: paths.manifest)
-            } catch {
-                try? removeDeployments(deployments, from: paths.addons)
-                throw error
+            ) { deployments in
+                let repository = ManagedRepository(
+                    id: repositoryID,
+                    name: repositoryName,
+                    remoteURL: trimmedURL,
+                    directoryName: directoryName,
+                    deployments: deployments
+                )
+                manifest.repositories.append(repository)
+                try saveManifest(manifest, at: paths.manifest, write: writeManifest)
             }
         } catch {
             try? FileManager.default.removeItem(at: repositoryURL)
@@ -437,7 +438,8 @@ enum AddonService {
         to addonsURL: URL,
         replacing currentDeployments: [Deployment],
         repositoryID: String,
-        manifest: Manifest
+        manifest: Manifest,
+        persist: ([Deployment]) throws -> Void = { _ in }
     ) throws -> [Deployment] {
         let fileManager = FileManager.default
         let otherManagedNames = Set(manifest.repositories
@@ -496,6 +498,7 @@ enum AddonService {
                 installedDestinations.append(destination)
             }
 
+            try persist(deployments)
             try? fileManager.removeItem(at: stagingURL)
             try? fileManager.removeItem(at: rollbackURL)
             return deployments
@@ -600,11 +603,15 @@ enum AddonService {
         }
     }
 
-    private static func saveManifest(_ manifest: Manifest, at url: URL) throws {
+    private static func saveManifest(
+        _ manifest: Manifest,
+        at url: URL,
+        write: (Data, URL) throws -> Void = { data, url in try data.write(to: url, options: .atomic) }
+    ) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(manifest).write(to: url, options: .atomic)
+        try write(encoder.encode(manifest), url)
     }
 
     private static func repositoryName(from url: URL) -> String {
