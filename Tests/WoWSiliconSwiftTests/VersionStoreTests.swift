@@ -56,6 +56,36 @@ final class VersionStoreTests: XCTestCase {
         XCTAssertFalse(result.warnings.isEmpty)
     }
 
+    func testLegacyRecoveryDoesNotOverwriteInvalidCurrentStore() throws {
+        let supportURL = try makeTemporaryDirectory()
+        let directory = supportURL.appendingPathComponent("WoWSilicon", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let current = directory.appendingPathComponent("versions.json")
+        let original = Data("{\"recoverable-profile\":\"fixture\", invalid json".utf8)
+        try original.write(to: current)
+        try """
+        {"current_version_id":"wrathsilicon","versions":{"wrathsilicon":{"game_path":"/fixture/Wrath"}}}
+        """.write(to: directory.appendingPathComponent("version_manager.json"), atomically: true, encoding: .utf8)
+
+        let store = VersionStore(supportDirectory: supportURL)
+        let result = store.loadVersionManager()
+        XCTAssertTrue(result.decodeFailed)
+        XCTAssertEqual(result.manager.versions["wrathsilicon"]?.gamePath, "/fixture/Wrath")
+        XCTAssertEqual(try Data(contentsOf: current), original)
+
+        try store.save(manager: result.manager)
+        let backups = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("versions-recovery-") }
+        let backup = try XCTUnwrap(backups.first)
+        XCTAssertEqual(backups.count, 1)
+        XCTAssertEqual(try Data(contentsOf: backup.appendingPathComponent("versions.json")), original)
+        let attributes = try FileManager.default.attributesOfItem(atPath: backup.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        XCTAssertFalse(store.loadVersionManager().decodeFailed)
+        try store.save(manager: result.manager)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix("versions-recovery-") }.count, 1)
+    }
+
     func testLoadMergesLegacyVersionManagerWhenNewStoreHasNoPaths() throws {
         let supportURL = try makeTemporaryDirectory()
         let legacyURL = supportURL.appendingPathComponent("WoWSilicon/version_manager.json")
@@ -87,6 +117,19 @@ final class VersionStoreTests: XCTestCase {
         XCTAssertFalse(wrath.settings.autoDeleteWdb)
         XCTAssertTrue(wrath.settings.enableMetalHud)
         XCTAssertTrue(wrath.settings.showTerminalNormally)
+    }
+
+    func testFailedRecoveryBackupLeavesInvalidStoreIntact() throws {
+        let supportURL = try makeTemporaryDirectory()
+        let directory = supportURL.appendingPathComponent("WoWSilicon", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let current = directory.appendingPathComponent("versions.json")
+        let original = Data("invalid fixture configuration".utf8)
+        try original.write(to: current)
+        let store = VersionStore(fileManager: RecoveryDirectoryFailingFileManager(), supportDirectory: supportURL)
+        XCTAssertThrowsError(try store.save(manager: VersionManager.makeDefault()))
+        XCTAssertEqual(try Data(contentsOf: current), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["versions.json"])
     }
 
     func testProfileSelectionPreservesDistinctSettingsAcrossSaveAndLoad() throws {
@@ -191,5 +234,14 @@ final class VersionStoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         tempURLs.append(url)
         return url
+    }
+}
+
+private final class RecoveryDirectoryFailingFileManager: FileManager, @unchecked Sendable {
+    override func createDirectory(at url: URL, withIntermediateDirectories createIntermediates: Bool, attributes: [FileAttributeKey: Any]? = nil) throws {
+        if url.lastPathComponent.hasPrefix("versions-recovery-") {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try super.createDirectory(at: url, withIntermediateDirectories: createIntermediates, attributes: attributes)
     }
 }
