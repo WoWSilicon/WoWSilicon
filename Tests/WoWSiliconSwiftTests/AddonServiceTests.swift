@@ -102,6 +102,44 @@ final class AddonServiceTests: XCTestCase {
         XCTAssertTrue(installedTOC.contains("Managed copy"))
     }
 
+    func testFailedManifestWriteRestoresUnmanagedAddons() throws {
+        let game = try makeGameDirectory()
+        let addons = game.appendingPathComponent("Interface/AddOns", isDirectory: true)
+        let repositories = game.appendingPathComponent("Interface/.wowsilicon-repositories", isDirectory: true)
+        let manifest = repositories.appendingPathComponent("manifest.json")
+        let original = addons.appendingPathComponent("Alpha/Alpha.toc")
+        try writeTOC(in: original.deletingLastPathComponent(), addonName: "Alpha", notes: "User copy")
+        try writeTOC(in: addons.appendingPathComponent("Alpha.bak"), addonName: "Alpha", notes: "Earlier backup")
+        try FileManager.default.createDirectory(at: repositories, withIntermediateDirectories: true)
+        let originalManifest = Data(#"{"version":1,"repositories":[]}"#.utf8)
+        try originalManifest.write(to: manifest)
+
+        let source = try makeGitRepository(named: "Replacement")
+        try writeTOC(in: source.appendingPathComponent("Alpha"), addonName: "Alpha", notes: "Managed copy")
+        try writeTOC(in: source.appendingPathComponent("Beta"), addonName: "Beta")
+        try commitAll(in: source, message: "Initial addons")
+
+        var reachedWrite = false
+        XCTAssertThrowsError(try AddonService.install(from: source.absoluteString, gamePath: game.path) { _, url in
+            reachedWrite = true
+            XCTAssertEqual(url, manifest)
+            XCTAssertTrue(try String(contentsOf: original, encoding: .utf8).contains("Managed copy"))
+            throw CocoaError(.fileWriteNoPermission)
+        })
+        XCTAssertTrue(reachedWrite)
+        XCTAssertEqual(try Data(contentsOf: manifest), originalManifest)
+        XCTAssertTrue(try String(contentsOf: original, encoding: .utf8).contains("User copy"))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: addons.path)), ["Alpha", "Alpha.bak"])
+        XCTAssertTrue(try String(contentsOf: addons.appendingPathComponent("Alpha.bak/Alpha.toc"), encoding: .utf8).contains("Earlier backup"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: repositories.path), ["manifest.json"])
+
+        try AddonService.install(from: source.absoluteString, gamePath: game.path)
+        XCTAssertTrue(try String(contentsOf: original, encoding: .utf8).contains("Managed copy"))
+        XCTAssertTrue(try String(contentsOf: addons.appendingPathComponent("Alpha.bak.1/Alpha.toc"), encoding: .utf8).contains("User copy"))
+        let installed = try AddonService.scanAddons(gamePath: game.path, checkUpdates: false, progress: nil)
+        XCTAssertEqual(installed.first(where: { $0.isManagedRepository })?.installedAddonNames, ["Alpha", "Beta"])
+    }
+
     func testLegacyDirectGitAddonRemainsVisible() throws {
         let game = try makeGameDirectory()
         let legacy = game.appendingPathComponent("Interface/AddOns/LegacyAddon", isDirectory: true)
