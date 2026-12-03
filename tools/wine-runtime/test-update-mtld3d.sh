@@ -39,7 +39,16 @@ if [[ "${FAIL_COPY:-0}" == 1 && "$1" == -pX && "$2" == */extracted/second ]]; th
 fi
 exec /bin/cp "$@"
 EOF
-chmod +x "$fixture/bin/curl" "$fixture/bin/cp"
+cat > "$fixture/bin/mv" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+if [[ "${FAIL_MOVE:-0}" == 1 && "$1" == */runtime/lib/second ]]; then
+  echo "Simulated final overlay move failure" >&2
+  exit 1
+fi
+exec /bin/mv "$@"
+EOF
+chmod +x "$fixture/bin/curl" "$fixture/bin/cp" "$fixture/bin/mv"
 export FIXTURE="$fixture"
 export PATH="$fixture/bin:$PATH"
 
@@ -53,11 +62,64 @@ cmp "$fixture/old-lock.json" "$embedded"
 printf 'old first\n' | cmp -s - "$runtime/lib/first"
 printf 'old second\n' | cmp -s - "$runtime/lib/second"
 
-update
+assert_updated() {
 cmp "$fixture/payload/first" "$runtime/lib/first"
 cmp "$fixture/payload/second" "$runtime/lib/second"
 cmp "$manifest" "$embedded"
 first_new="$(shasum -a 256 "$runtime/lib/first" | awk '{print $1}')"
 second_new="$(shasum -a 256 "$runtime/lib/second" | awk '{print $1}')"
 jq -e --arg first "$first_new" --arg second "$second_new" '.mtld3d.version == "v-new" and .overlays.mtld3d[0].sha256 == $first and .overlays.mtld3d[1].sha256 == $second' "$manifest" >/dev/null
+}
+
+reset_fixture() {
+  mkdir -p "$runtime/lib" "$(dirname "$embedded")"
+  printf 'old first\n' > "$runtime/lib/first"
+  printf 'old second\n' > "$runtime/lib/second"
+  cp "$fixture/old-lock.json" "$manifest"
+  cp "$fixture/old-lock.json" "$embedded"
+}
+
+assert_old_runtime() {
+  cmp "$fixture/old-lock.json" "$embedded"
+  printf 'old first\n' | cmp -s - "$runtime/lib/first"
+  printf 'old second\n' | cmp -s - "$runtime/lib/second"
+}
+
+assert_new_lock() {
+  local first second
+  first="$(shasum -a 256 "$fixture/payload/first" | awk '{print $1}')"
+  second="$(shasum -a 256 "$fixture/payload/second" | awk '{print $1}')"
+  jq -e --arg first "$first" --arg second "$second" '.mtld3d.version == "v-new" and .overlays.mtld3d[0].sha256 == $first and .overlays.mtld3d[1].sha256 == $second' "$manifest" >/dev/null
+}
+
+update
+assert_updated
+
+reset_fixture
+update --dry-run
+cmp "$fixture/old-lock.json" "$manifest"
+assert_old_runtime
+
+reset_fixture
+update --skip-assemble
+assert_new_lock
+assert_old_runtime
+
+reset_fixture
+rm -rf "$runtime"
+update
+assert_new_lock
+[[ ! -e "$runtime" ]]
+
+reset_fixture
+if FAIL_MOVE=1 update; then
+  echo "Expected final overlay move failure" >&2
+  exit 1
+fi
+cmp "$fixture/old-lock.json" "$manifest"
+cmp "$fixture/old-lock.json" "$embedded"
+cmp "$fixture/payload/first" "$runtime/lib/first"
+printf 'old second\n' | cmp -s - "$runtime/lib/second"
+update
+assert_updated
 echo "MTLd3D update regression passed"
